@@ -3,10 +3,15 @@ import { MatterService } from '../service/matter_service.js';
 import { z } from 'zod';
 import logger from '../../../utils/logger.js';
 
+const SUPPORTED_SORT_BYS = [
+  'created_at',
+  'updated_at',
+] as const;
+
 const querySchema = z.object({
   page: z.string().optional().transform((val) => (val ? parseInt(val, 10) : 1)),
   limit: z.string().optional().transform((val) => (val ? parseInt(val, 10) : 25)),
-  sortBy: z.string().optional().default('created_at'),
+  sortBy: z.enum(SUPPORTED_SORT_BYS).optional().default('created_at'),
   sortOrder: z.enum(['asc', 'desc']).optional().default('desc'),
   search: z.string().optional().default(''),
 });
