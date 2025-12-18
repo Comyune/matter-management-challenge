@@ -1,7 +1,9 @@
 import pool from '../../../db/pool.js';
 import { Matter, MatterListParams, FieldValue, UserValue, CurrencyValue, StatusValue } from '../../types.js';
 import logger from '../../../utils/logger.js';
-import { PoolClient } from 'pg';
+import { escapeLiteral, PoolClient } from 'pg';
+
+export type SortOrder = 'asc' | 'desc';
 
 export class MatterRepo {
   /**
@@ -38,14 +40,7 @@ export class MatterRepo {
       const searchCondition = '';
       const queryParams: (string | number)[] = [];
       const paramIndex = 1;
-
-      // Determine sort column
-      let orderByClause = 'tt.created_at DESC';
-      if (sortBy === 'created_at') {
-        orderByClause = `tt.created_at ${sortOrder.toUpperCase()}`;
-      } else if (sortBy === 'updated_at') {
-        orderByClause = `tt.updated_at ${sortOrder.toUpperCase()}`;
-      }
+      const orderJoinClause = await this.generateOrderJoinClause(client, sortBy);
 
       // Get total count
       const countQuery = `
@@ -60,11 +55,12 @@ export class MatterRepo {
 
       // Get matters
       const mattersQuery = `
-        SELECT DISTINCT tt.id, tt.board_id, tt.created_at, tt.updated_at
+        SELECT DISTINCT tt.id, tt.board_id, tt.created_at, tt.updated_at, ordering.value
         FROM ticketing_ticket tt
         LEFT JOIN ticketing_ticket_field_value ttfv ON tt.id = ttfv.ticket_id
+        INNER JOIN (${orderJoinClause}) AS ordering ON tt.id = ordering.ticket_id
         WHERE 1=1 ${searchCondition}
-        ORDER BY ${orderByClause}
+        ORDER BY ordering.value ${sortOrder.toUpperCase()} NULLS LAST
         LIMIT $${paramIndex} OFFSET $${paramIndex + 1}
       `;
       
@@ -367,7 +363,49 @@ export class MatterRepo {
       client.release();
     }
   }
+
+  private async generateOrderJoinClause(client: PoolClient, sortBy: string): Promise<string> {
+    const BASE_FIELDS = ['updated_at', 'created_at'];
+    const COMPUTED_FIELDS = ['cycle_time', 'sla'];
+    const DEFAULT_SORT_CLAUSE = `SELECT tt.ticket_id, tt.created_at AS value FROM ticketing_ticket tt`;
+
+    if (BASE_FIELDS.includes(sortBy)) {
+      return `SELECT tt.id AS ticket_id, tt.${sortBy} AS value FROM ticketing_ticket tt`;
+    }
+
+    if (COMPUTED_FIELDS.includes(sortBy)) {
+      // TODO: Implement computed fields
+      return DEFAULT_SORT_CLAUSE;
+    }
+
+    const fieldResult = await client.query(
+      `SELECT id AS field_id, field_type FROM ticketing_fields WHERE name = $1`,
+      [sortBy],
+    );
+    if (fieldResult.rows.length === 0) {
+      logger.warn(`Field ${sortBy} not found`);
+      return DEFAULT_SORT_CLAUSE;
+    }
+
+    const {field_id, field_type} = fieldResult.rows[0];
+
+    switch (field_type) {
+      case 'text':
+      case 'number':
+      case 'date':
+      case 'boolean':
+      case 'currency':
+        return `
+        SELECT ttfv.ticket_id, ttfv.${field_type}_value::text AS value 
+        FROM ticketing_ticket_field_value ttfv
+        WHERE ttfv.ticket_field_id = ${escapeLiteral(field_id)}
+        `;
+
+      default:
+        logger.warn(`Unsupported field type: ${field_type}`);
+        return DEFAULT_SORT_CLAUSE;
+    }
+  }
 }
 
 export default MatterRepo;
-

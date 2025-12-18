@@ -6,6 +6,16 @@ import logger from '../../../utils/logger.js';
 const SUPPORTED_SORT_BYS = [
   'created_at',
   'updated_at',
+  'subject',
+  'cycle_time',
+  'sla',
+  'Case Number',
+  'Status',
+  'Priority',
+  'Contract Value',
+  'Due Date',
+  'Urgent',
+  'Assigned To',
 ] as const;
 
 const querySchema = z.object({
