@@ -1,5 +1,6 @@
 import { config } from '../../../utils/config.js';
 import { SLAStatus, CycleTime } from '../../types.js';
+import { MatterRepo } from '../repo/matter_repo.js';
 
 /**
  * CycleTimeService - Calculate resolution times and SLA status for matters
@@ -26,40 +27,80 @@ import { SLAStatus, CycleTime } from '../../types.js';
  * - Caching strategies for high load
  * - Database query optimization
  */
-export class CycleTimeService {
-  // SLA threshold in milliseconds (candidates will use this in their implementation)
-  private _slaThresholdMs: number;
 
-  constructor() {
-    this._slaThresholdMs = config.SLA_THRESHOLD_HOURS * 60 * 60 * 1000;
+const SECONDS_IN_MS = 1000;
+const MINUTES_IN_MS = SECONDS_IN_MS * 60;
+const HOURS_IN_MS = MINUTES_IN_MS * 60;
+const DAY_IN_MS = HOURS_IN_MS * 24;
+
+export class CycleTimeService {
+  private _slaThresholdMs: number;
+  private _repo: MatterRepo;
+
+  public readonly SLAStatus: Record<string, SLAStatus> = {
+    IN_PROGRESS: 'In Progress',
+    MET: 'Met',
+    BREACHED: 'Breached',
+    NA: 'N/A',
+  };
+
+  constructor({repo}: {repo: MatterRepo}) {
+    this._repo = repo;
+    this._slaThresholdMs = config.SLA_THRESHOLD_HOURS * HOURS_IN_MS;
   }
 
-  async calculateCycleTimeAndSLA(
-    _ticketId: string,
-    _currentStatusGroupName: string | null,
-  ): Promise<{ cycleTime: CycleTime; sla: SLAStatus }> {
-    // TODO: Implement cycle time calculation
-    // See requirements in class documentation above
-    
-    // Placeholder return - replace with actual implementation
+  async calculateCycleTimeAndSLA(ticketId: string): Promise<{ cycleTime: CycleTime; sla: SLAStatus }> {
+    const { startedAt, completedAt } = await this._repo.getCycleDatetimes(ticketId);
+    const completedAtOrNow = completedAt || new Date();
+    const resolutionTimeMs = startedAt && completedAtOrNow ? completedAtOrNow.getTime() - startedAt.getTime() : null;
+    const isInProgress = startedAt && !completedAt ? true : false;
+    const resolutionTimeFormatted = this._formatDuration(resolutionTimeMs, isInProgress);
+    const sla = this._calculateSLAStatus(resolutionTimeMs, isInProgress);
+
     return {
       cycleTime: {
-        resolutionTimeMs: null,
-        resolutionTimeFormatted: 'N/A',
-        isInProgress: false,
-        startedAt: null,
-        completedAt: null,
+        resolutionTimeMs,
+        resolutionTimeFormatted,
+        isInProgress,
+        startedAt,
+        completedAt,
       },
-      sla: 'In Progress',
+      sla
     };
   }
 
-  // Helper method for formatting durations (candidates will implement this)
-  private _formatDuration(_durationMs: number, _isInProgress: boolean): string {
-    // TODO: Implement duration formatting
-    // Format as "2h 30m", "3d 5h", etc.
-    // Prefix with "In Progress: " if matter is not complete
-    return 'N/A';
+  private _formatDuration(durationMs: number | null, isInProgress: boolean): string {
+    if (!durationMs) {
+      return this.SLAStatus.N_A;
+    }
+    const days = Math.floor(durationMs / DAY_IN_MS);
+    const hours = Math.floor((durationMs % DAY_IN_MS) / HOURS_IN_MS);
+    const minutes = Math.floor((durationMs % HOURS_IN_MS) / MINUTES_IN_MS);
+    const seconds = Math.floor((durationMs % MINUTES_IN_MS) / SECONDS_IN_MS);
+
+    if (days > 0) {
+      return `${days}d ${hours}h`;
+    }
+    if (hours > 0) {
+      return `${hours}h ${minutes}m`;
+    }
+    if (minutes > 0) {
+      return `${minutes}m ${seconds}s`;
+    }
+    return `${seconds}s`;
+  }
+
+  private _calculateSLAStatus(resolutionTimeMs: number | null, isInProgress: boolean): SLAStatus {
+    if (isInProgress) {
+      return this.SLAStatus.IN_PROGRESS;
+    }
+    if (resolutionTimeMs && resolutionTimeMs < this._slaThresholdMs) {
+      return this.SLAStatus.MET;
+    }
+    if (resolutionTimeMs && resolutionTimeMs >= this._slaThresholdMs) {
+      return this.SLAStatus.BREACHED;
+    }
+    return this.SLAStatus.NA;
   }
 }
 

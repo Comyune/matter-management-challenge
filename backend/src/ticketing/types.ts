@@ -44,7 +44,7 @@ export interface CycleTime {
   completedAt: Date | null;
 }
 
-export type SLAStatus = 'In Progress' | 'Met' | 'Breached';
+export type SLAStatus = 'In Progress' | 'Met' | 'Breached' | 'N/A';
 
 export interface MatterListParams {
   page?: number;

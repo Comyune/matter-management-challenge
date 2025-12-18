@@ -125,6 +125,38 @@ export class MatterRepo {
     }
   }
 
+  async getCycleDatetimes(
+    ticketId: string
+  ): Promise<{ startedAt: Date | null; completedAt: Date | null }> {
+    const DONE_STATUS_GROUP_NAME = 'Done';
+    const client = await pool.connect();
+    const query = `
+      WITH done_status_ids AS (
+        SELECT tfso.id 
+        FROM ticketing_field_status_options AS tfso 
+        INNER JOIN ticketing_field_status_groups AS tfsg 
+          ON tfso.group_id = tfsg.id AND tfsg.name = $2
+      )
+      SELECT 
+        MIN(tcth.transitioned_at) FILTER (WHERE tcth.from_status_id IS NULL) AS started_at,
+        MAX(tcth.transitioned_at) FILTER (WHERE tcth.from_status_id IS NOT NULL AND dsi.id IS NOT NULL) AS completed_at
+      FROM ticketing_cycle_time_histories AS tcth
+      LEFT JOIN done_status_ids AS dsi ON tcth.to_status_id = dsi.id
+      WHERE tcth.ticket_id = $1;
+    `;
+
+    try {
+      const {rows} = await client.query(query, [ticketId, DONE_STATUS_GROUP_NAME]);
+      const row = rows[0] || {};
+      return {
+        startedAt: row.started_at ? new Date(row.started_at) : null,
+        completedAt: row.completed_at ? new Date(row.completed_at) : null,
+      };
+    } finally {
+      client.release();
+    }
+  }
+
   /**
    * Get all field values for a matter
    */

@@ -8,7 +8,7 @@ export class MatterService {
 
   constructor() {
     this.matterRepo = new MatterRepo();
-    this.cycleTimeService = new CycleTimeService();
+    this.cycleTimeService = new CycleTimeService({repo: this.matterRepo});
   }
 
   async getMatters(params: MatterListParams): Promise<MatterListResponse> {
@@ -18,18 +18,7 @@ export class MatterService {
     // Calculate cycle time and SLA for each matter
     const enrichedMatters = await Promise.all(
       matters.map(async (matter) => {
-        // Get current status group name
-        const statusField = matter.fields['Status'];
-        let statusGroupName: string | null = null;
-        
-        if (statusField && statusField.value && typeof statusField.value === 'object') {
-          statusGroupName = (statusField.value as StatusValue).groupName || null;
-        }
-
-        const { cycleTime, sla } = await this.cycleTimeService.calculateCycleTimeAndSLA(
-          matter.id,
-          statusGroupName,
-        );
+        const { cycleTime, sla } = await this.cycleTimeService.calculateCycleTimeAndSLA(matter.id);
 
         return {
           ...matter,
@@ -57,18 +46,7 @@ export class MatterService {
       return null;
     }
 
-    // Calculate cycle time and SLA
-    const statusField = matter.fields['Status'];
-    let statusGroupName: string | null = null;
-    
-    if (statusField && statusField.value && typeof statusField.value === 'object') {
-      statusGroupName = (statusField.value as StatusValue).groupName || null;
-    }
-
-    const { cycleTime, sla } = await this.cycleTimeService.calculateCycleTimeAndSLA(
-      matter.id,
-      statusGroupName,
-    );
+    const { cycleTime, sla } = await this.cycleTimeService.calculateCycleTimeAndSLA(matter.id);
 
     return {
       ...matter,
