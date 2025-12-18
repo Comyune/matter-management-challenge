@@ -3,6 +3,7 @@
 # Build stage
 FROM node:18-alpine AS builder
 
+RUN npm install -g tsx
 WORKDIR /app
 
 # Copy package files

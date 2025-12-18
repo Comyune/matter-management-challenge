@@ -7,7 +7,6 @@ import { checkDatabaseConnection } from './db/pool.js';
 import { matterRouter } from './ticketing/matter/routes.js';
 
 const app = express();
-const port = config.PORT;
 
 // Middleware
 app.use(helmet());
@@ -80,7 +79,7 @@ process.on('SIGINT', () => {
 });
 
 // Start server
-async function startServer() {
+async function startServer({port, nodeEnv}: {port: number, nodeEnv: string}) {
   try {
     // Check database connection
     const dbConnected = await checkDatabaseConnection();
@@ -91,7 +90,7 @@ async function startServer() {
 
     app.listen(port, () => {
       logger.info(`Matter Management API listening on port ${port}`);
-      logger.info(`Environment: ${config.NODE_ENV}`);
+      logger.info(`Environment: ${nodeEnv}`);
       logger.info(`Health check: http://localhost:${port}/health`);
     });
   } catch (error) {
@@ -100,7 +99,4 @@ async function startServer() {
   }
 }
 
-startServer();
-
-export default app;
-
+export { app, startServer };
