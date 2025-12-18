@@ -26,6 +26,7 @@ logs-frontend: ## Tail frontend logs only
 
 clean: ## Remove all containers, volumes, and images
 	docker compose down -v --rmi all
+	docker compose -f docker-compose.dev.yml down -v --rmi all
 
 test-backend: ## Run backend tests
 	cd backend && npm test
