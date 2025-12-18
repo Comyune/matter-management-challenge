@@ -19,7 +19,16 @@ export function MatterTable({ matters, sortBy, sortOrder, onSort }: MatterTableP
   };
 
   const renderSLA = (matter: Matter) => {
-    return <span>{matter.sla}</span>;
+    switch (matter.sla) {
+      case 'In Progress':
+        return <span className="text-blue-600">{matter.sla}</span>;
+      case 'Met':
+        return <span className="text-green-600">{matter.sla}</span>;
+      case 'Breached':
+        return <span className="text-red-600">{matter.sla}</span>;
+      default:
+        return <span className="text-gray-500">{matter.sla}</span>;
+    }
   };
 
   const renderSortIcon = (column: string) => {
