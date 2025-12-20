@@ -481,7 +481,7 @@ export class MatterRepo {
     const ilikeSearch = escapeLiteral(`%${search}%`);
 
     return `
-      SELECT ticket_id
+      SELECT DISTINCT ticket_id
       FROM ticketing_ticket_field_value AS ttfv
       LEFT JOIN users ON ttfv.user_value = users.id
       LEFT JOIN ticketing_field_status_options AS tfsg ON ttfv.status_reference_value_uuid = tfsg.id
@@ -496,6 +496,22 @@ export class MatterRepo {
         OR to_char(ttfv.date_value, 'Mon FMDD, YYYY') = ${escapedSearch}
         OR to_char(ttfv.date_value, 'YYYY-MM-DD') ILIKE ${ilikeSearch}
         OR CONCAT(users.first_name, ' ', users.last_name) ILIKE ${ilikeSearch}
+       
+      UNION 
+
+      SELECT DISTINCT ticket_id
+      FROM (
+        SELECT 
+          ticket_id,
+          EXTRACT(DAY FROM stop_at - start_at)
+            || 'd '
+            || EXTRACT(HOUR FROM stop_at - start_at)
+            || 'h '
+            || EXTRACT(MINUTE FROM stop_at - start_at)
+            || 'm' AS duration_formatted
+        FROM cycle_times
+      ) AS durations
+      WHERE duration_formatted ILIKE ${ilikeSearch}
     `;
   }
 }
