@@ -493,7 +493,8 @@ export class MatterRepo {
         OR (ttfv.currency_value->'amount')::text = ${numberSearch}
         OR ttfv.text_value %> ${escapedSearch}
         OR ttfv.string_value %> ${escapedSearch}
-        OR to_char(ttfv.date_value, 'YYYY-MM-DD') ILIKE '%' || ${escapedSearch} || '%'
+        OR to_char(ttfv.date_value, 'Mon FMDD, YYYY') = ${escapedSearch}
+        OR to_char(ttfv.date_value, 'YYYY-MM-DD') ILIKE ${ilikeSearch}
         OR CONCAT(users.first_name, ' ', users.last_name) ILIKE ${ilikeSearch}
     `;
   }
