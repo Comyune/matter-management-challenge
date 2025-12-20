@@ -55,6 +55,9 @@ export class MatterRepo {
 
       // Get matters
       const mattersQuery = `
+        WITH 
+          done_status_ids AS (${this._cteDoneStatusIds}),
+          cycle_times AS (${this._cteCycleTimes})
         SELECT DISTINCT tt.id, tt.board_id, tt.created_at, tt.updated_at, ordering.value
         FROM ticketing_ticket tt
         LEFT JOIN ticketing_ticket_field_value ttfv ON tt.id = ttfv.ticket_id
@@ -123,30 +126,24 @@ export class MatterRepo {
 
   async getCycleDatetimes(
     ticketId: string
-  ): Promise<{ startedAt: Date | null; completedAt: Date | null }> {
-    const DONE_STATUS_GROUP_NAME = 'Done';
+  ): Promise<{ startAt: Date | null; stopAt: Date | null }> {
     const client = await pool.connect();
+
     const query = `
-      WITH done_status_ids AS (
-        SELECT tfso.id 
-        FROM ticketing_field_status_options AS tfso 
-        INNER JOIN ticketing_field_status_groups AS tfsg 
-          ON tfso.group_id = tfsg.id AND tfsg.name = $2
-      )
-      SELECT 
-        MIN(tcth.transitioned_at) FILTER (WHERE tcth.from_status_id IS NULL) AS started_at,
-        MAX(tcth.transitioned_at) FILTER (WHERE tcth.from_status_id IS NOT NULL AND dsi.id IS NOT NULL) AS completed_at
-      FROM ticketing_cycle_time_histories AS tcth
-      LEFT JOIN done_status_ids AS dsi ON tcth.to_status_id = dsi.id
-      WHERE tcth.ticket_id = $1;
+      WITH 
+        done_status_ids AS (${this._cteDoneStatusIds}),
+        cycle_times AS (${this._cteCycleTimes})
+      SELECT start_at, stop_at
+      FROM cycle_times
+      WHERE ticket_id = $1;
     `;
 
     try {
-      const {rows} = await client.query(query, [ticketId, DONE_STATUS_GROUP_NAME]);
+      const {rows} = await client.query(query, [ticketId]);
       const row = rows[0] || {};
       return {
-        startedAt: row.started_at ? new Date(row.started_at) : null,
-        completedAt: row.completed_at ? new Date(row.completed_at) : null,
+        startAt: row.start_at ? new Date(row.start_at) : null,
+        stopAt: row.stop_at ? new Date(row.stop_at) : null,
       };
     } finally {
       client.release();
@@ -367,15 +364,24 @@ export class MatterRepo {
   private async generateOrderJoinClause(client: PoolClient, sortBy: string): Promise<string> {
     const BASE_FIELDS = ['updated_at', 'created_at'];
     const COMPUTED_FIELDS = ['cycle_time', 'sla'];
-    const DEFAULT_SORT_CLAUSE = `SELECT tt.ticket_id, tt.created_at AS value FROM ticketing_ticket tt`;
+    const FALLBACK_ORDER_CLAUSE = `SELECT tt.id AS ticket_id, tt.created_at AS value FROM ticketing_ticket AS tt`;
 
     if (BASE_FIELDS.includes(sortBy)) {
-      return `SELECT tt.id AS ticket_id, tt.${sortBy} AS value FROM ticketing_ticket tt`;
+      return `SELECT tt.id AS ticket_id, tt.${sortBy} AS value FROM ticketing_ticket AS tt`;
     }
 
     if (COMPUTED_FIELDS.includes(sortBy)) {
-      // TODO: Implement computed fields
-      return DEFAULT_SORT_CLAUSE;
+      switch (sortBy) {
+        case 'cycle_time':
+        case 'sla':
+          return `
+            SELECT ticket_id, (stop_at - start_at) AS value
+            FROM cycle_times
+          `;
+        default:
+          logger.warn(`Unrecognized computed sort field: ${sortBy}`);
+          return FALLBACK_ORDER_CLAUSE;
+      }
     }
 
     const fieldResult = await client.query(
@@ -384,28 +390,53 @@ export class MatterRepo {
     );
     if (fieldResult.rows.length === 0) {
       logger.warn(`Field ${sortBy} not found`);
-      return DEFAULT_SORT_CLAUSE;
+      return FALLBACK_ORDER_CLAUSE;
     }
 
     const {field_id, field_type} = fieldResult.rows[0];
 
     switch (field_type) {
       case 'text':
+      case 'boolean':
       case 'number':
       case 'date':
-      case 'boolean':
       case 'currency':
         return `
-        SELECT ttfv.ticket_id, ttfv.${field_type}_value::text AS value 
+        SELECT ttfv.ticket_id, ttfv.${field_type}_value AS value 
         FROM ticketing_ticket_field_value ttfv
         WHERE ttfv.ticket_field_id = ${escapeLiteral(field_id)}
         `;
 
       default:
         logger.warn(`Unsupported field type: ${field_type}`);
-        return DEFAULT_SORT_CLAUSE;
+        return FALLBACK_ORDER_CLAUSE;
     }
   }
+
+  private readonly _doneStatusGroupName : string = 'Done';
+
+  private readonly _cteDoneStatusIds : string = `
+    SELECT tfso.id 
+    FROM ticketing_field_status_options AS tfso 
+    INNER JOIN ticketing_field_status_groups AS tfsg 
+      ON tfsg.deleted_at IS NULL
+      AND tfso.group_id = tfsg.id 
+      AND tfsg.name = '${this._doneStatusGroupName}'
+  `;
+
+  private readonly _cteCycleTimes : string = `
+    SELECT 
+      tt.id AS ticket_id,
+      MIN(tcth.transitioned_at) FILTER (WHERE tcth.from_status_id IS NULL) AS start_at,
+      COALESCE(
+        MAX(tcth.transitioned_at) FILTER (WHERE dsi.id IS NOT NULL),
+        NOW()
+      ) AS stop_at
+    FROM ticketing_ticket AS tt
+    INNER JOIN ticketing_cycle_time_histories AS tcth ON tt.id = tcth.ticket_id
+    LEFT JOIN done_status_ids AS dsi ON tcth.to_status_id = dsi.id
+    GROUP BY tt.id
+  `;
 }
 
 export default MatterRepo;
