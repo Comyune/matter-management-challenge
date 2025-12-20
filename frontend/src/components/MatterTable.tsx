@@ -113,7 +113,7 @@ export function MatterTable({ matters, sortBy, sortOrder, onSort }: MatterTableP
   return (
     <div className="overflow-x-auto">
       <table className="min-w-full divide-y divide-gray-200">
-        <thead className="bg-gray-50">
+        <thead className="bg-gray-50 cursor-pointer">
           <tr>
             <th
               onClick={() => onSort('subject')}
