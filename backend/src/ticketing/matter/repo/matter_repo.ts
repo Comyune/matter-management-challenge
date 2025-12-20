@@ -470,22 +470,31 @@ export class MatterRepo {
   `;
 
   private _cteTicketSearch(search: string): string {
-    if(search.trim().length === 0) {
+    search = search.trim();
+
+    if(search.length === 0) {
       return `SELECT id FROM ticketing_ticket`;
     }
 
     const escapedSearch = escapeLiteral(search);
     const numberSearch = escapeLiteral(search.replace(/,/g, ''));
+    const ilikeSearch = escapeLiteral(`%${search}%`);
 
     return `
       SELECT ticket_id
       FROM ticketing_ticket_field_value AS ttfv
+      LEFT JOIN users ON ttfv.user_value = users.id
+      LEFT JOIN ticketing_field_status_options AS tfsg ON ttfv.status_reference_value_uuid = tfsg.id
+      LEFT JOIN ticketing_field_options AS tfo ON ttfv.select_reference_value_uuid = tfo.id
       WHERE 
         ttfv.number_value::text = ${numberSearch}
+        OR tfsg.label = ${escapedSearch}
+        OR tfo.label = ${escapedSearch}
         OR (ttfv.currency_value->'amount')::text = ${numberSearch}
         OR ttfv.text_value %> ${escapedSearch}
         OR ttfv.string_value %> ${escapedSearch}
         OR to_char(ttfv.date_value, 'YYYY-MM-DD') ILIKE '%' || ${escapedSearch} || '%'
+        OR CONCAT(users.first_name, ' ', users.last_name) ILIKE ${ilikeSearch}
     `;
   }
 }
