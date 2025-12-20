@@ -407,6 +407,30 @@ export class MatterRepo {
         WHERE ttfv.ticket_field_id = ${escapeLiteral(field_id)}
         `;
 
+      case 'user':
+        return `
+        SELECT ttfv.ticket_id, u.first_name || ' ' || u.last_name AS value 
+        FROM ticketing_ticket_field_value AS ttfv
+        LEFT JOIN users u ON ttfv.user_value = u.id
+        WHERE ttfv.ticket_field_id = ${escapeLiteral(field_id)}
+        `;
+
+      case 'status':
+        return `
+        SELECT ttfv.ticket_id, tfsg.sequence AS value 
+        FROM ticketing_ticket_field_value AS ttfv
+        LEFT JOIN ticketing_field_status_options AS tfsg ON ttfv.status_reference_value_uuid = tfsg.id
+        WHERE ttfv.ticket_field_id = ${escapeLiteral(field_id)}
+        `;
+
+      case 'select':
+        return `
+        SELECT ttfv.ticket_id, tfo.sequence AS value 
+        FROM ticketing_ticket_field_value AS ttfv
+        LEFT JOIN ticketing_field_options AS tfo ON ttfv.select_reference_value_uuid = tfo.id
+        WHERE ttfv.ticket_field_id = ${escapeLiteral(field_id)}
+        `;
+
       default:
         logger.warn(`Unsupported field type: ${field_type}`);
         return FALLBACK_ORDER_CLAUSE;
