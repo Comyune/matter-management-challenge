@@ -29,21 +29,27 @@ export class MatterRepo {
    * - Use connection pooling effectively
    */
   async getMatters(params: MatterListParams) {
-    const { page = 1, limit = 25, sortBy = 'created_at', sortOrder = 'desc' } = params;
+    const { page = 1, limit = 25, sortBy = 'created_at', sortOrder = 'desc', search = '' } = params;
     const offset = (page - 1) * limit;
 
     const client = await pool.connect();
 
     try {
-      // TODO: Implement search condition
-      // Currently search is not implemented - add ILIKE queries with pg_trgm
-      const searchCondition = '';
+      let searchCondition = '';
+      if (search?.length > 0) {
+        searchCondition = `AND tt.id IN (SELECT ticket_id FROM ticket_search)`;
+      }
+
       const queryParams: (string | number)[] = [];
       const paramIndex = 1;
       const orderJoinClause = await this.generateOrderJoinClause(client, sortBy);
 
       // Get total count
       const countQuery = `
+        WITH 
+          done_status_ids AS (${this._cteDoneStatusIds}),
+          cycle_times AS (${this._cteCycleTimes}),
+          ticket_search AS (${this._cteTicketSearch(search)})
         SELECT COUNT(DISTINCT tt.id) as total
         FROM ticketing_ticket tt
         LEFT JOIN ticketing_ticket_field_value ttfv ON tt.id = ttfv.ticket_id
@@ -57,7 +63,8 @@ export class MatterRepo {
       const mattersQuery = `
         WITH 
           done_status_ids AS (${this._cteDoneStatusIds}),
-          cycle_times AS (${this._cteCycleTimes})
+          cycle_times AS (${this._cteCycleTimes}),
+          ticket_search AS (${this._cteTicketSearch(search)})
         SELECT DISTINCT tt.id, tt.board_id, tt.created_at, tt.updated_at, ordering.value
         FROM ticketing_ticket tt
         LEFT JOIN ticketing_ticket_field_value ttfv ON tt.id = ttfv.ticket_id
@@ -461,6 +468,26 @@ export class MatterRepo {
     LEFT JOIN done_status_ids AS dsi ON tcth.to_status_id = dsi.id
     GROUP BY tt.id
   `;
+
+  private _cteTicketSearch(search: string): string {
+    if(search.trim().length === 0) {
+      return `SELECT id FROM ticketing_ticket`;
+    }
+
+    const escapedSearch = escapeLiteral(search);
+    const numberSearch = escapeLiteral(search.replace(/,/g, ''));
+
+    return `
+      SELECT ticket_id
+      FROM ticketing_ticket_field_value AS ttfv
+      WHERE 
+        ttfv.number_value::text = ${numberSearch}
+        OR (ttfv.currency_value->'amount')::text = ${numberSearch}
+        OR ttfv.text_value %> ${escapedSearch}
+        OR ttfv.string_value %> ${escapedSearch}
+        OR to_char(ttfv.date_value, 'YYYY-MM-DD') ILIKE '%' || ${escapedSearch} || '%'
+    `;
+  }
 }
 
 export default MatterRepo;

@@ -1,5 +1,3 @@
-import { useState } from 'react';
-
 export function SearchBar({ onSearch }: { onSearch: (search: string) => void }) {
   return (
     <input 
