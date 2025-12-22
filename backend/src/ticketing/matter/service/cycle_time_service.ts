@@ -50,10 +50,10 @@ export class CycleTimeService {
   }
 
   async calculateCycleTimeAndSLA(ticketId: string): Promise<{ cycleTime: CycleTime; sla: SLAStatus }> {
-    const { startAt, stopAt } = await this._repo.getCycleDatetimes(ticketId);
-    const completedAtOrNow = stopAt || new Date();
-    const resolutionTimeMs = startAt && completedAtOrNow ? completedAtOrNow.getTime() - startAt.getTime() : null;
-    const isInProgress = startAt && !stopAt ? true : false;
+    const { startedAt, completedAt } = await this._repo.getCycleDatetimes(ticketId);
+    const completedAtOrNow = completedAt || new Date();
+    const resolutionTimeMs = startedAt && completedAtOrNow ? completedAtOrNow.getTime() - startedAt.getTime() : null;
+    const isInProgress = startedAt && !completedAt ? true : false;
     const resolutionTimeFormatted = this._formatDuration(resolutionTimeMs, isInProgress);
     const sla = this._calculateSLAStatus(resolutionTimeMs, isInProgress);
 
@@ -62,8 +62,8 @@ export class CycleTimeService {
         resolutionTimeMs,
         resolutionTimeFormatted,
         isInProgress,
-        startedAt: startAt,
-        completedAt: stopAt,
+        startedAt,
+        completedAt
       },
       sla
     };
