@@ -32,7 +32,6 @@ export class MatterRepo {
   async getMatters(params: MatterListParams) {
     const { page = 1, limit = 25, sortBy = 'created_at', sortOrder = 'desc', search = '' } = params;
     const offset = (page - 1) * limit;
-    const slaThresholdMs = config.SLA_THRESHOLD_HOURS * 1000 * 60 * 60;
 
     const client = await pool.connect();
 
@@ -43,7 +42,6 @@ export class MatterRepo {
       }
 
       const queryParams: (string | number)[] = [];
-      const paramIndex = 1;
       const orderJoinClause = await this.generateOrderJoinClause(client, sortBy);
 
       // Get total count
@@ -51,11 +49,10 @@ export class MatterRepo {
         WITH 
           done_status_ids AS (${this._cteDoneStatusIds}),
           cycle_times AS (${this._cteCycleTimes}),
-          cycle_times_with_sla_status AS (${this._cteCycleTimesWithSLAStatus(slaThresholdMs)}),
+          cycle_times_with_sla_status AS (${this._cteCycleTimesWithSLAStatus()}),
           ticket_search AS (${this._cteTicketSearch(search)})
         SELECT COUNT(DISTINCT tt.id) as total
         FROM ticketing_ticket AS tt
-        LEFT JOIN ticketing_ticket_field_value ttfv ON tt.id = ttfv.ticket_id
         WHERE 1=1 ${searchCondition}
       `;
       
@@ -67,15 +64,14 @@ export class MatterRepo {
         WITH 
           done_status_ids AS (${this._cteDoneStatusIds}),
           cycle_times AS (${this._cteCycleTimes}),
-          cycle_times_with_sla_status AS (${this._cteCycleTimesWithSLAStatus(slaThresholdMs)}),
+          cycle_times_with_sla_status AS (${this._cteCycleTimesWithSLAStatus()}),
           ticket_search AS (${this._cteTicketSearch(search)})
         SELECT DISTINCT tt.id, tt.board_id, tt.created_at, tt.updated_at, ordering.value
         FROM ticketing_ticket AS tt
-        LEFT JOIN ticketing_ticket_field_value ttfv ON tt.id = ttfv.ticket_id
-        INNER JOIN (${orderJoinClause}) AS ordering ON tt.id = ordering.ticket_id
+        LEFT JOIN (${orderJoinClause}) AS ordering ON tt.id = ordering.ticket_id
         WHERE 1=1 ${searchCondition}
         ORDER BY ordering.value ${sortOrder.toUpperCase()} NULLS LAST
-        LIMIT $${paramIndex} OFFSET $${paramIndex + 1}
+        LIMIT $1 OFFSET $2
       `;
       
       queryParams.push(limit, offset);
@@ -139,13 +135,12 @@ export class MatterRepo {
     ticketId: string
   ): Promise<{ startedAt: Date | null; completedAt: Date | null; slaStatus: string }> {
     const client = await pool.connect();
-    const slaThresholdMs = config.SLA_THRESHOLD_HOURS * 1000 * 60 * 60;
 
     const query = `
       WITH 
         done_status_ids AS (${this._cteDoneStatusIds}),
         cycle_times AS (${this._cteCycleTimes}),
-        cycle_times_with_sla_status AS (${this._cteCycleTimesWithSLAStatus(slaThresholdMs)})
+        cycle_times_with_sla_status AS (${this._cteCycleTimesWithSLAStatus()})
       SELECT start_at, completed_at, sla_status
       FROM cycle_times_with_sla_status
       WHERE ticket_id = $1;
@@ -417,7 +412,7 @@ export class MatterRepo {
       case 'currency':
         return `
         SELECT ttfv.ticket_id, ttfv.${field_type}_value AS value 
-        FROM ticketing_ticket_field_value ttfv
+        FROM ticketing_ticket_field_value AS ttfv
         WHERE ttfv.ticket_field_id = ${escapeLiteral(field_id)}
         `;
 
@@ -459,7 +454,7 @@ export class MatterRepo {
     INNER JOIN ticketing_field_status_groups AS tfsg 
       ON tfsg.deleted_at IS NULL
       AND tfso.group_id = tfsg.id 
-      AND tfsg.name = '${this._doneStatusGroupName}'
+      AND tfsg.name = ${escapeLiteral(this._doneStatusGroupName)}
   `;
 
   private readonly _cteCycleTimes : string = `
@@ -499,13 +494,13 @@ export class MatterRepo {
         ttfv.number_value::text = ${numberSearch}
         OR tfsg.label = ${escapedSearch}
         OR tfo.label = ${escapedSearch}
+        OR to_char(ttfv.date_value, 'Mon FMDD, YYYY') = ${escapedSearch}
         OR (ttfv.currency_value->'amount')::text = ${numberSearch}
+        OR ctwss.sla_status = ${escapedSearch}
         OR ttfv.text_value %> ${escapedSearch}
         OR ttfv.string_value %> ${escapedSearch}
-        OR to_char(ttfv.date_value, 'Mon FMDD, YYYY') = ${escapedSearch}
         OR to_char(ttfv.date_value, 'YYYY-MM-DD') ILIKE ${ilikeSearch}
         OR CONCAT(users.first_name, ' ', users.last_name) ILIKE ${ilikeSearch}
-        OR ctwss.sla_status = ${escapedSearch}
 
       UNION 
 
@@ -525,7 +520,7 @@ export class MatterRepo {
     `;
   }
 
-  private _cteCycleTimesWithSLAStatus(slaThresholdMs: number) : string {
+  private _cteCycleTimesWithSLAStatus() : string {
     return `
       SELECT 
         ticket_id,
@@ -535,13 +530,15 @@ export class MatterRepo {
         stop_at - start_at AS duration,
         CASE 
           WHEN completed_at IS NULL THEN 'In Progress'
-          WHEN EXTRACT(EPOCH FROM (stop_at - start_at)) * 1000 > ${slaThresholdMs}
+          WHEN EXTRACT(EPOCH FROM (stop_at - start_at)) * 1000 > ${this._cteSLAThresholdMs}
           THEN 'Breached' 
           ELSE 'Met'
         END AS sla_status
       FROM cycle_times
     `;
   }
+
+  private _cteSLAThresholdMs : number = config.SLA_THRESHOLD_HOURS * 1000 * 60 * 60;
 }
 
 export default MatterRepo;
