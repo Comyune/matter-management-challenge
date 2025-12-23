@@ -1,4 +1,10 @@
 -- Matter Management MVP Database Schema
+-- Set up application constants
+ALTER DATABASE matter_db SET config.sla_threshold_hours = '8';
+ALTER DATABASE matter_db SET config.done_status_group_name = 'Done';
+
+-- Create enums
+CREATE TYPE enum_ticketing_sla_status AS ENUM ('In Progress', 'Met', 'Breached');
 
 -- Enable required extensions
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
@@ -111,8 +117,16 @@ CREATE TABLE ticketing_ticket (
     board_id UUID NOT NULL REFERENCES ticketing_board(id),
     platform_type VARCHAR(50) DEFAULT 'web' NOT NULL,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
-    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+    _cycle_started_at TIMESTAMP WITH TIME ZONE,
+    _cycle_completed_at TIMESTAMP WITH TIME ZONE,
+    _cycle_completed_time_ms BIGINT,
+    _cycle_sla_status enum_ticketing_sla_status DEFAULT 'In Progress' NOT NULL 
 );
+COMMENT ON COLUMN ticketing_ticket._cycle_started_at IS 'Computed: cycle start time';
+COMMENT ON COLUMN ticketing_ticket._cycle_completed_at IS 'Computed: cycle end time';
+COMMENT ON COLUMN ticketing_ticket._cycle_completed_time_ms IS 'Computed: cycle duration in milliseconds';
+COMMENT ON COLUMN ticketing_ticket._cycle_sla_status IS 'Computed: SLA status (In Progress, Met, Breached)';
 
 -- Ticket field values (EAV pattern)
 CREATE TABLE ticketing_ticket_field_value (
@@ -164,4 +178,74 @@ CREATE INDEX idx_ticket_field_value_string_trgm ON ticketing_ticket_field_value 
 CREATE INDEX idx_ticket_field_value_number ON ticketing_ticket_field_value(number_value);
 CREATE INDEX idx_ticket_field_value_date ON ticketing_ticket_field_value(date_value);
 CREATE INDEX idx_ticketing_ticket_created_at ON ticketing_ticket(created_at);
+CREATE INDEX idx_ticket_cycle_completed_time_ms ON ticketing_ticket(_cycle_completed_time_ms);
+CREATE INDEX idx_ticket_cycle_sla_status ON ticketing_ticket(_cycle_sla_status);
 
+-- Calculate cycle SLA status
+CREATE OR REPLACE FUNCTION calculate_cycle_sla_status(started_at TIMESTAMP WITH TIME ZONE, completed_at TIMESTAMP WITH TIME ZONE)
+RETURNS enum_ticketing_sla_status AS $$
+DECLARE
+    cycle_ms BIGINT;
+BEGIN
+    IF started_at IS NULL OR completed_at IS NULL THEN
+        RETURN 'In Progress';
+    END IF;
+
+    cycle_ms := EXTRACT(EPOCH FROM (completed_at - started_at)) * 1000;
+
+    IF cycle_ms > current_setting('config.sla_threshold_hours')::BIGINT * 60 * 60 * 1000 THEN
+        RETURN 'Breached';
+    ELSE
+        RETURN 'Met';
+    END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Create trigger functions for computed columns
+CREATE OR REPLACE FUNCTION update_ticketing_ticket_computed_columns()
+RETURNS TRIGGER AS $$
+DECLARE
+  started_at TIMESTAMP WITH TIME ZONE;
+  completed_at TIMESTAMP WITH TIME ZONE;
+  completed_time_ms BIGINT;
+BEGIN
+    -- Calculate started_at
+    SELECT MIN(transitioned_at) 
+    FROM ticketing_cycle_time_histories 
+    WHERE ticket_id = NEW.ticket_id
+    AND from_status_id IS NULL
+    INTO started_at;
+
+    -- Calculate completed_at
+    WITH done_status_ids AS (
+        SELECT id FROM ticketing_field_status_options WHERE group_id = (
+            SELECT id FROM ticketing_field_status_groups WHERE name = current_setting('config.done_status_group_name')
+        )
+    )
+    SELECT MIN(transitioned_at)
+    FROM ticketing_cycle_time_histories
+    WHERE ticket_id = NEW.ticket_id
+    AND to_status_id IN (SELECT id FROM done_status_ids)
+    INTO completed_at;
+
+    -- Calculate completed_time_ms
+    SELECT EXTRACT(EPOCH FROM completed_at - started_at) * 1000
+    INTO completed_time_ms;
+
+    -- Update the ticket with the computed values
+    UPDATE ticketing_ticket SET
+        _cycle_started_at = started_at,
+        _cycle_completed_at = completed_at,
+        _cycle_completed_time_ms = completed_time_ms,
+        _cycle_sla_status = calculate_cycle_sla_status(started_at, completed_at)
+    WHERE id = NEW.ticket_id;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Trigger to update computed columns when cycle time history is updated
+CREATE OR REPLACE TRIGGER update_ticketing_ticket_computed_columns_trigger
+AFTER INSERT OR UPDATE
+ON ticketing_cycle_time_histories
+FOR EACH ROW EXECUTE FUNCTION update_ticketing_ticket_computed_columns();
