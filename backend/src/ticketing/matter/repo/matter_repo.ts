@@ -382,10 +382,19 @@ export class MatterRepo {
     if (COMPUTED_FIELDS.includes(sortBy)) {
       switch (sortBy) {
         case 'cycle_time':
+          return `
+            SELECT 
+              id AS ticket_id, 
+              COALESCE(
+                _cycle_completed_time_ms,
+                (EXTRACT(EPOCH FROM NOW() - COALESCE(_cycle_started_at, created_at)) * 1000)::BIGINT
+              ) AS value
+            FROM ticketing_ticket
+          `;
         case 'sla':
           return `
-            SELECT ticket_id, (stop_at - start_at) AS value
-            FROM cycle_times
+            SELECT id AS ticket_id, _cycle_sla_status AS value
+            FROM ticketing_ticket
           `;
         default:
           logger.warn(`Unrecognized computed sort field: ${sortBy}`);
