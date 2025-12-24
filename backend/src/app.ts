@@ -1,7 +1,6 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import { config } from './utils/config.js';
 import logger from './utils/logger.js';
 import { checkDatabaseConnection } from './db/pool.js';
 import { matterRouter } from './ticketing/matter/routes.js';

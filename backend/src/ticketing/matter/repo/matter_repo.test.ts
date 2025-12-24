@@ -8,15 +8,21 @@ import { Matter, UserValue, CurrencyValue, StatusValue } from '../../types.js';
  */
 
 const TOTAL_SEEDS = 10000;
+type sortable = number | string | Date | boolean | StatusValue | UserValue | CurrencyValue | null | undefined;
 
-function expectSorting(matters: Matter[], callback: (matter: Matter) => any) {
+function expectSorting(matters: Matter[], callback: (matter: Matter) => sortable) {
   const result = matters.every((matter, index) => {
     if (index === 0) {
       return true;
     }
 
     const previousMatter = matters[index - 1];
-    return callback(previousMatter) <= callback(matter);
+    const previousValue = callback(previousMatter);
+    const currentValue = callback(matter);
+    if (!previousValue || !currentValue) {
+      throw new Error('Sortable value is null or undefined');
+    }
+    return previousValue <= currentValue;
   });
 
   expect(result, 'Matters are sorted correctly').toBe(true);
