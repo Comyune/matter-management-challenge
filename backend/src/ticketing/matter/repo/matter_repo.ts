@@ -1,10 +1,26 @@
 import pool from '../../../db/pool.js';
-import { Matter, MatterListParams, FieldValue, UserValue, CurrencyValue, StatusValue } from '../../types.js';
+import { Matter, MatterListParams, FieldValue, UserValue, CurrencyValue, StatusValue, CycleTime } from '../../types.js';
 import logger from '../../../utils/logger.js';
 import { escapeLiteral, PoolClient } from 'pg';
-import config from '../../../utils/config.js';
 
 export type SortOrder = 'asc' | 'desc';
+export enum SLAStatus {
+  IN_PROGRESS = 'In Progress',
+  MET = 'Met',
+  BREACHED = 'Breached',
+  NA = 'N/A',
+}
+export type MatterRow = {
+  id: string;
+  board_id: string;
+  created_at: Date;
+  updated_at: Date;
+  _cycle_started_at: Date | null;
+  _cycle_completed_at: Date | null;
+  _cycle_sla_status: string | null;
+  _search_text: string | null;
+  _ordering_value: unknown;
+}
 
 export class MatterRepo {
   /**
@@ -38,7 +54,7 @@ export class MatterRepo {
     try {
       let searchCondition = '';
       if (search?.length > 0) {
-        searchCondition = `AND tt.id IN (SELECT ticket_id FROM ticket_search)`;
+        searchCondition = `AND tt._search_text ILIKE ${escapeLiteral(`%${search.trim()}%`)}`;
       }
 
       const queryParams: (string | number)[] = [];
@@ -46,31 +62,30 @@ export class MatterRepo {
 
       // Get total count
       const countQuery = `
-        WITH 
-          done_status_ids AS (${this._cteDoneStatusIds}),
-          cycle_times AS (${this._cteCycleTimes}),
-          cycle_times_with_sla_status AS (${this._cteCycleTimesWithSLAStatus()}),
-          ticket_search AS (${this._cteTicketSearch(search)})
-        SELECT COUNT(DISTINCT tt.id) as total
+        SELECT COUNT(tt.id) as total
         FROM ticketing_ticket AS tt
         WHERE 1=1 ${searchCondition}
       `;
-      
+
       const countResult = await client.query(countQuery, queryParams);
+      const order = sortOrder.toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
       const total = parseInt(countResult.rows[0].total);
 
       // Get matters
       const mattersQuery = `
-        WITH 
-          done_status_ids AS (${this._cteDoneStatusIds}),
-          cycle_times AS (${this._cteCycleTimes}),
-          cycle_times_with_sla_status AS (${this._cteCycleTimesWithSLAStatus()}),
-          ticket_search AS (${this._cteTicketSearch(search)})
-        SELECT DISTINCT tt.id, tt.board_id, tt.created_at, tt.updated_at, ordering.value
+        SELECT 
+          DISTINCT tt.id, 
+          tt.board_id, 
+          tt.created_at, 
+          tt.updated_at, 
+          _cycle_started_at, 
+          _cycle_completed_at, 
+          _cycle_sla_status,
+          ordering.value AS _ordering_value
         FROM ticketing_ticket AS tt
         LEFT JOIN (${orderJoinClause}) AS ordering ON tt.id = ordering.ticket_id
         WHERE 1=1 ${searchCondition}
-        ORDER BY ordering.value ${sortOrder.toUpperCase()} NULLS LAST
+        ORDER BY ordering.value ${order} NULLS LAST
         LIMIT $1 OFFSET $2
       `;
       
@@ -80,15 +95,18 @@ export class MatterRepo {
       // Get all fields for these matters
       const matters: Matter[] = [];
 
-      for (const matterRow of mattersResult.rows) {
+      for (const matterRow of mattersResult.rows as MatterRow[]) {
         const fields = await this.getMatterFields(client, matterRow.id);
+        const cycleTime = this._calculateCycleTime(matterRow);
         
         matters.push({
           id: matterRow.id,
           boardId: matterRow.board_id,
           fields,
-          createdAt: matterRow.created_at,
-          updatedAt: matterRow.updated_at,
+          cycleTime,
+          sla: this._stringToSLAStatus(matterRow._cycle_sla_status),
+          createdAt: matterRow.created_at.toISOString(),
+          updatedAt: matterRow.updated_at.toISOString(),
         });
       }
 
@@ -125,34 +143,6 @@ export class MatterRepo {
         fields,
         createdAt: matterRow.created_at,
         updatedAt: matterRow.updated_at,
-      };
-    } finally {
-      client.release();
-    }
-  }
-
-  async getCycleDatetimes(
-    ticketId: string
-  ): Promise<{ startedAt: Date | null; completedAt: Date | null; slaStatus: string }> {
-    const client = await pool.connect();
-
-    const query = `
-      WITH 
-        done_status_ids AS (${this._cteDoneStatusIds}),
-        cycle_times AS (${this._cteCycleTimes}),
-        cycle_times_with_sla_status AS (${this._cteCycleTimesWithSLAStatus()})
-      SELECT start_at, completed_at, sla_status
-      FROM cycle_times_with_sla_status
-      WHERE ticket_id = $1;
-    `;
-
-    try {
-      const {rows} = await client.query(query, [ticketId]);
-      const row = rows[0] || {};
-      return {
-        startedAt: row.start_at ? new Date(row.start_at) : null,
-        completedAt: row.completed_at ? new Date(row.completed_at) : null,
-        slaStatus: row.sla_status,
       };
     } finally {
       client.release();
@@ -387,7 +377,11 @@ export class MatterRepo {
               id AS ticket_id, 
               COALESCE(
                 _cycle_completed_time_ms,
-                (EXTRACT(EPOCH FROM NOW() - COALESCE(_cycle_started_at, created_at)) * 1000)::BIGINT
+                (
+                  EXTRACT(
+                    EPOCH FROM NOW() - COALESCE(_cycle_started_at, created_at)
+                  ) * 1000
+                )::BIGINT
               ) AS value
             FROM ticketing_ticket
           `;
@@ -402,10 +396,12 @@ export class MatterRepo {
       }
     }
 
+    // Ensure the sortBy field exists
     const fieldResult = await client.query(
       `SELECT id AS field_id, field_type FROM ticketing_fields WHERE name = $1`,
       [sortBy],
     );
+
     if (fieldResult.rows.length === 0) {
       logger.warn(`Field ${sortBy} not found`);
       return FALLBACK_ORDER_CLAUSE;
@@ -455,99 +451,34 @@ export class MatterRepo {
     }
   }
 
-  private readonly _doneStatusGroupName : string = 'Done';
+  private _calculateCycleTime(matterRow: MatterRow): CycleTime {
+    const startedAt = matterRow._cycle_started_at || matterRow.created_at;
+    const completedAt = matterRow._cycle_completed_at || new Date();
+    const resolutionTimeMs = completedAt.getTime() - startedAt.getTime();
+    const resolutionTimeFormatted = this._formatDuration(resolutionTimeMs);
 
-  private readonly _cteDoneStatusIds : string = `
-    SELECT tfso.id 
-    FROM ticketing_field_status_options AS tfso 
-    INNER JOIN ticketing_field_status_groups AS tfsg 
-      ON tfsg.deleted_at IS NULL
-      AND tfso.group_id = tfsg.id 
-      AND tfsg.name = ${escapeLiteral(this._doneStatusGroupName)}
-  `;
-
-  private readonly _cteCycleTimes : string = `
-    SELECT 
-      tt.id AS ticket_id,
-      MIN(tcth.transitioned_at) FILTER (WHERE tcth.from_status_id IS NULL) AS start_at,
-      MAX(tcth.transitioned_at) FILTER (WHERE dsi.id IS NOT NULL) AS completed_at,
-      COALESCE(
-        MAX(tcth.transitioned_at) FILTER (WHERE dsi.id IS NOT NULL),
-        NOW()
-      ) AS stop_at
-    FROM ticketing_ticket AS tt
-    INNER JOIN ticketing_cycle_time_histories AS tcth ON tt.id = tcth.ticket_id
-    LEFT JOIN done_status_ids AS dsi ON tcth.to_status_id = dsi.id
-    GROUP BY tt.id
-  `;
-
-  private _cteTicketSearch(search: string): string {
-    search = search.trim();
-
-    if(search.length === 0) {
-      return `SELECT id FROM ticketing_ticket`;
+    return {
+      resolutionTimeMs,
+      resolutionTimeFormatted,
+      isInProgress: matterRow._cycle_sla_status === SLAStatus.IN_PROGRESS,
+      startedAt,
+      completedAt,
     }
-
-    const escapedSearch = escapeLiteral(search);
-    const numberSearch = escapeLiteral(search.replace(/,/g, ''));
-    const ilikeSearch = escapeLiteral(`%${search}%`);
-
-    return `
-      SELECT DISTINCT ttfv.ticket_id
-      FROM ticketing_ticket_field_value AS ttfv
-      LEFT JOIN users ON ttfv.user_value = users.id
-      LEFT JOIN ticketing_field_status_options AS tfsg ON ttfv.status_reference_value_uuid = tfsg.id
-      LEFT JOIN ticketing_field_options AS tfo ON ttfv.select_reference_value_uuid = tfo.id
-      LEFT JOIN cycle_times_with_sla_status AS ctwss ON ttfv.ticket_id = ctwss.ticket_id
-      WHERE 
-        ttfv.number_value::text = ${numberSearch}
-        OR tfsg.label = ${escapedSearch}
-        OR tfo.label = ${escapedSearch}
-        OR to_char(ttfv.date_value, 'Mon FMDD, YYYY') = ${escapedSearch}
-        OR (ttfv.currency_value->'amount')::text = ${numberSearch}
-        OR ctwss.sla_status = ${escapedSearch}
-        OR ttfv.text_value %> ${escapedSearch}
-        OR ttfv.string_value %> ${escapedSearch}
-        OR to_char(ttfv.date_value, 'YYYY-MM-DD') ILIKE ${ilikeSearch}
-        OR CONCAT(users.first_name, ' ', users.last_name) ILIKE ${ilikeSearch}
-
-      UNION 
-
-      SELECT DISTINCT ticket_id
-      FROM (
-        SELECT 
-          ticket_id,
-          EXTRACT(DAY FROM stop_at - start_at)
-            || 'd '
-            || EXTRACT(HOUR FROM stop_at - start_at)
-            || 'h '
-            || EXTRACT(MINUTE FROM stop_at - start_at)
-            || 'm' AS duration_formatted
-        FROM cycle_times
-      ) AS durations
-      WHERE duration_formatted ILIKE ${ilikeSearch}
-    `;
   }
 
-  private _cteCycleTimesWithSLAStatus() : string {
-    return `
-      SELECT 
-        ticket_id,
-        completed_at,
-        stop_at,
-        start_at,
-        stop_at - start_at AS duration,
-        CASE 
-          WHEN completed_at IS NULL THEN 'In Progress'
-          WHEN EXTRACT(EPOCH FROM (stop_at - start_at)) * 1000 > ${this._cteSLAThresholdMs}
-          THEN 'Breached' 
-          ELSE 'Met'
-        END AS sla_status
-      FROM cycle_times
-    `;
+  private _formatDuration(durationMs: number): string {
+    const MINUTE_IN_MS = 60 * 1000;
+    const HOUR_IN_MS = 60 * MINUTE_IN_MS;
+    const DAY_IN_MS = 24 * HOUR_IN_MS;
+
+    return `${Math.floor(durationMs / DAY_IN_MS)}d ${Math.floor((durationMs % DAY_IN_MS) / HOUR_IN_MS)}h ${Math.floor((durationMs % HOUR_IN_MS) / MINUTE_IN_MS)}m`;
   }
 
-  private _cteSLAThresholdMs : number = config.SLA_THRESHOLD_HOURS * 1000 * 60 * 60;
+  private _stringToSLAStatus(value: string | null): SLAStatus {
+    return value && Object.values(SLAStatus).includes(value as SLAStatus) 
+      ? (value as SLAStatus) 
+      : SLAStatus.NA;
+  }
 }
 
 export default MatterRepo;

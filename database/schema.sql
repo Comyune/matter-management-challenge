@@ -121,12 +121,14 @@ CREATE TABLE ticketing_ticket (
     _cycle_started_at TIMESTAMP WITH TIME ZONE,
     _cycle_completed_at TIMESTAMP WITH TIME ZONE,
     _cycle_completed_time_ms BIGINT,
-    _cycle_sla_status enum_ticketing_sla_status DEFAULT 'In Progress' NOT NULL 
+    _cycle_sla_status enum_ticketing_sla_status DEFAULT 'In Progress' NOT NULL,
+    _search_text TEXT
 );
 COMMENT ON COLUMN ticketing_ticket._cycle_started_at IS 'Computed: cycle start time';
 COMMENT ON COLUMN ticketing_ticket._cycle_completed_at IS 'Computed: cycle end time';
 COMMENT ON COLUMN ticketing_ticket._cycle_completed_time_ms IS 'Computed: cycle duration in milliseconds';
 COMMENT ON COLUMN ticketing_ticket._cycle_sla_status IS 'Computed: SLA status (In Progress, Met, Breached)';
+COMMENT ON COLUMN ticketing_ticket._search_text IS 'Computed: Search text';
 
 -- Ticket field values (EAV pattern)
 CREATE TABLE ticketing_ticket_field_value (
@@ -171,8 +173,7 @@ CREATE INDEX idx_cycle_time_histories_status_field ON ticketing_cycle_time_histo
 CREATE INDEX idx_cycle_time_histories_to_status ON ticketing_cycle_time_histories(to_status_id);
 
 -- Indexes for text search
-CREATE INDEX idx_ticket_field_value_text_trgm ON ticketing_ticket_field_value USING gin (text_value gin_trgm_ops);
-CREATE INDEX idx_ticket_field_value_string_trgm ON ticketing_ticket_field_value USING gin (string_value gin_trgm_ops);
+CREATE INDEX idx_ticketing_ticket_search_text_trgm ON ticketing_ticket USING gin (_search_text gin_trgm_ops);
 
 -- Indexes for sorting and filtering
 CREATE INDEX idx_ticket_field_value_number ON ticketing_ticket_field_value(number_value);
@@ -201,8 +202,66 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- Calculate search text for ticketing_ticket
+CREATE OR REPLACE FUNCTION calculate_ticketing_ticket_search_text(target_ticket_id UUID)
+RETURNS TEXT AS $$
+DECLARE
+    search_text TEXT;
+BEGIN
+    SELECT string_agg(
+        CONCAT_WS(chr(10), 
+            text_value, 
+            string_value, 
+            tfsg.label,
+            tfo.label,
+            number_value::TEXT, 
+            currency_value->>'amount', 
+            u.first_name || ' ' || u.last_name, 
+            to_char(number_value, 'FM999,999,999,999'),
+            to_char(date_value, 'Mon FMDD, YYYY'), 
+            to_char((currency_value->>'amount')::FLOAT, 'FM999,999,999,999.99')
+        ), 
+        chr(10)
+    )
+    FROM ticketing_ticket_field_value AS ttfv
+    LEFT JOIN users AS u ON ttfv.user_value = u.id
+    LEFT JOIN ticketing_field_status_options AS tfsg ON ttfv.status_reference_value_uuid = tfsg.id
+    LEFT JOIN ticketing_field_options AS tfo ON ttfv.select_reference_value_uuid = tfo.id
+    WHERE ttfv.ticket_id = target_ticket_id 
+    INTO search_text;
+
+    WITH cycle_interval AS (
+        SELECT 
+            id,
+            _cycle_sla_status,
+            COALESCE(
+                (_cycle_completed_time_ms || ' milliseconds')::INTERVAL,
+                NOW() - COALESCE(_cycle_started_at, created_at)
+            ) interval
+        FROM ticketing_ticket
+    )
+    SELECT CONCAT_WS(chr(10),
+        search_text, 
+        _cycle_sla_status,
+        (
+            EXTRACT(DAY FROM interval)
+            || 'd '
+            || EXTRACT(HOUR FROM interval)
+            || 'h '
+            || EXTRACT(MINUTE FROM interval)
+            || 'm' 
+        )
+    )
+    FROM cycle_interval
+    WHERE id = target_ticket_id
+    INTO search_text;
+
+    RETURN search_text;
+END;
+$$ LANGUAGE plpgsql;
+
 -- Create trigger functions for computed columns
-CREATE OR REPLACE FUNCTION update_ticketing_ticket_computed_columns()
+CREATE OR REPLACE FUNCTION after_upsert_on_ticketing_cycle_time_histories()
 RETURNS TRIGGER AS $$
 DECLARE
   started_at TIMESTAMP WITH TIME ZONE;
@@ -232,7 +291,7 @@ BEGIN
     SELECT EXTRACT(EPOCH FROM completed_at - started_at) * 1000
     INTO completed_time_ms;
 
-    -- Update the ticket with the computed values
+    -- Update the ticket with the computed cycle time values
     UPDATE ticketing_ticket SET
         _cycle_started_at = started_at,
         _cycle_completed_at = completed_at,
@@ -240,12 +299,48 @@ BEGIN
         _cycle_sla_status = calculate_cycle_sla_status(started_at, completed_at)
     WHERE id = NEW.ticket_id;
 
+    -- Update search text
+    UPDATE ticketing_ticket SET
+        _search_text = calculate_ticketing_ticket_search_text(NEW.ticket_id)
+    WHERE id = NEW.ticket_id;
+
     RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
 
--- Trigger to update computed columns when cycle time history is updated
-CREATE OR REPLACE TRIGGER update_ticketing_ticket_computed_columns_trigger
+-- Trigger to update search text on ticketing_ticket when ticketing_ticket is updated
+CREATE OR REPLACE FUNCTION before_upsert_on_ticketing_ticket()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW._search_text = calculate_ticketing_ticket_search_text(NEW.id);
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Trigger to update search text on ticketing_ticket when ticketing_ticket_field_value is updated
+CREATE OR REPLACE FUNCTION after_upsert_on_ticketing_ticket_field_value()
+RETURNS TRIGGER AS $$
+BEGIN
+    UPDATE ticketing_ticket SET
+        _search_text = calculate_ticketing_ticket_search_text(NEW.ticket_id)
+    WHERE id = NEW.ticket_id;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Setup triggers
+
+CREATE OR REPLACE TRIGGER trigger_before_upsert_on_ticketing_ticket
+BEFORE INSERT OR UPDATE
+ON ticketing_ticket
+FOR EACH ROW EXECUTE FUNCTION before_upsert_on_ticketing_ticket();
+
+CREATE OR REPLACE TRIGGER trigger_after_upsert_on_ticketing_cycle_time_histories
 AFTER INSERT OR UPDATE
 ON ticketing_cycle_time_histories
-FOR EACH ROW EXECUTE FUNCTION update_ticketing_ticket_computed_columns();
+FOR EACH ROW EXECUTE FUNCTION after_upsert_on_ticketing_cycle_time_histories();
+
+CREATE OR REPLACE TRIGGER trigger_after_upsert_on_ticketing_ticket_field_value
+AFTER INSERT OR UPDATE
+ON ticketing_ticket_field_value
+FOR EACH ROW EXECUTE FUNCTION after_upsert_on_ticketing_ticket_field_value();
