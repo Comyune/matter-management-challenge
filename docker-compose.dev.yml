@@ -64,6 +64,15 @@ services:
       - matter-network-dev
     restart: unless-stopped
 
+  adminer:
+    image: adminer
+    container_name: matter-management-adminer-dev
+    ports:
+      - "8081:8080"
+    networks:
+      - matter-network-dev
+    restart: unless-stopped
+
   # Frontend React app (development mode with hot reload)
   frontend:
     image: node:18-alpine
